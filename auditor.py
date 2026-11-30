@@ -3,6 +3,7 @@ import ssl
 import socket
 import json
 import argparse
+import dns.resolver
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -22,6 +23,42 @@ def check_ssl_expiry(hostname):
     except Exception as e:
         return {"valid": False, "error": str(e)}
 
+def check_dns_security(domain):
+    # सबडोमेन या पोर्ट हटाकर मुख्य डोमेन निकालें
+    base_domain = domain.split(":")[0]
+    if base_domain.startswith("www."):
+        base_domain = base_domain[4:]
+
+    dns_results = {"SPF": "Missing", "DMARC": "Missing"}
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = ["1.1.1.1", "8.8.8.8"]
+    resolver.timeout = 5
+    resolver.lifetime = 5
+
+    # 1. SPF Check (TXT record on root domain)
+    try:
+        answers = resolver.resolve(base_domain, 'TXT')
+        for rdata in answers:
+            txt_val = rdata.to_text().strip('"')
+            if txt_val.startswith("v=spf1"):
+                dns_results["SPF"] = "Present"
+                break
+    except Exception:
+        pass
+
+    # 2. DMARC Check (TXT record on _dmarc.domain)
+    try:
+        answers = resolver.resolve(f"_dmarc.{base_domain}", 'TXT')
+        for rdata in answers:
+            txt_val = rdata.to_text().strip('"')
+            if txt_val.startswith("v=DMARC1"):
+                dns_results["DMARC"] = "Present"
+                break
+    except Exception:
+        pass
+
+    return dns_results
+
 def audit_single_target(url):
     if not url.startswith("http"):
         url = "https://" + url
@@ -30,6 +67,8 @@ def audit_single_target(url):
     print(f"[*] Auditing: {url}")
 
     ssl_info = check_ssl_expiry(hostname)
+    dns_info = check_dns_security(hostname)
+
     security_headers = [
         "Strict-Transport-Security",
         "Content-Security-Policy",
@@ -40,7 +79,7 @@ def audit_single_target(url):
     ]
 
     try:
-        response = requests.get(url, timeout=10, headers={"User-Agent": "WebSecAuditor/1.0"})
+        response = requests.get(url, timeout=10, headers={"User-Agent": "WebSecAuditor/2.0"})
         headers = {k.lower(): v for k, v in response.headers.items()}
 
         passed = 0
@@ -64,13 +103,14 @@ def audit_single_target(url):
 
         score = int((passed / len(security_headers)) * 100)
         ssl_days = ssl_info.get("days_left", "N/A") if ssl_info["valid"] else "Error"
-        print(f"    -> HTTP: {response.status_code} | Score: {score}/100 | SSL Days Left: {ssl_days}")
+        print(f"    -> HTTP: {response.status_code} | Header Score: {score}/100 | SSL: {ssl_days}d | SPF: {dns_info['SPF']} | DMARC: {dns_info['DMARC']}")
 
         return {
             "target": response.url,
             "http_status": response.status_code,
             "server": headers.get("server", "Hidden"),
             "ssl": ssl_info,
+            "dns_security": dns_info,
             "score": score,
             "headers": header_status,
             "cookie_warnings": cookie_issues
@@ -83,13 +123,17 @@ def generate_html_dashboard(data, html_file):
     rows = ""
     for item in data["results"]:
         if "error" in item:
-            rows += f"<tr><td>{item['target']}</td><td colspan='4' style='color:#ff5252;'>Error: {item['error']}</td></tr>"
+            rows += f"<tr><td>{item['target']}</td><td colspan='5' style='color:#ff5252;'>Error: {item['error']}</td></tr>"
             continue
 
         score = item["score"]
         color = "#00e676" if score >= 80 else ("#ffca28" if score >= 50 else "#ff5252")
         ssl_days = f"{item['ssl'].get('days_left')} days" if item["ssl"].get("valid") else "Invalid"
         
+        dns_sec = item.get("dns_security", {})
+        spf_badge = f"<span style='color:#00e676;'>SPF: ✓</span>" if dns_sec.get("SPF") == "Present" else "<span style='color:#ff5252;'>SPF: ✗</span>"
+        dmarc_badge = f"<span style='color:#00e676;'>DMARC: ✓</span>" if dns_sec.get("DMARC") == "Present" else "<span style='color:#ff5252;'>DMARC: ✗</span>"
+
         missing = [h for h, status in item["headers"].items() if status == "Missing"]
         missing_str = ", ".join(missing) if missing else "None (All Present)"
 
@@ -99,6 +143,7 @@ def generate_html_dashboard(data, html_file):
             <td>{item['http_status']}</td>
             <td style="color:{color}; font-weight:bold;">{score}/100</td>
             <td>{ssl_days}</td>
+            <td>{spf_badge} | {dmarc_badge}</td>
             <td style="font-size:0.9em;">{missing_str}</td>
         </tr>"""
 
@@ -107,7 +152,7 @@ def generate_html_dashboard(data, html_file):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Web Security Audit Report</title>
+    <title>Web Security Audit Report v2.0</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121212; color: #e0e0e0; padding: 20px; }}
         h2 {{ color: #00e676; margin-bottom: 5px; }}
@@ -119,14 +164,15 @@ def generate_html_dashboard(data, html_file):
     </style>
 </head>
 <body>
-    <h2>Defensive Security Audit Report</h2>
+    <h2>Defensive Security Audit Report (v2.0)</h2>
     <p><strong>Scan Time (UTC):</strong> {data['scan_time_utc']} | <strong>Targets Scanned:</strong> {data['total_targets']}</p>
     <table>
         <tr>
             <th>Target URL</th>
             <th>Status</th>
-            <th>Security Score</th>
+            <th>Header Score</th>
             <th>SSL Validity</th>
+            <th>Email DNS Security</th>
             <th>Missing Headers</th>
         </tr>
         {rows}
@@ -139,7 +185,7 @@ def generate_html_dashboard(data, html_file):
     print(f"[+] HTML Dashboard saved: {html_file}")
 
 def main():
-    parser = argparse.ArgumentParser(description="Defensive HTTP Header & SSL Security Auditor")
+    parser = argparse.ArgumentParser(description="Defensive HTTP Header, SSL & DNS Security Auditor v2.0")
     parser.add_argument("-u", "--url", help="Audit a single domain or URL")
     parser.add_argument("-f", "--file", help="Path to a .txt file containing target domains")
     parser.add_argument("-o", "--output", default="audit_report.json", help="Output JSON filename")
